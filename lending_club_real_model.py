@@ -32,7 +32,7 @@ DATA_PATH = "/root/.openclaw/workspace/data/accepted_2007_to_2018Q4.csv"
 OUT_DIR   = "/root/.openclaw/workspace/projects/lending-club-real-validation"
 os.makedirs(OUT_DIR, exist_ok=True)
 
-TEMPORAL_CUTOFF = "2015-12-31"   # dev: <= cutoff  |  monitoring: > cutoff
+TEMPORAL_CUTOFF = "2015-06-30"   # dev: <= cutoff  |  monitoring: > cutoff
 DB_PATH         = os.path.join(OUT_DIR, "mv_assistant.db")
 
 # ─── 1. Data Sampling ─────────────────────────────────────────────────────────
@@ -41,19 +41,16 @@ print("STEP 1: Loading 100k stratified sample from real Lending Club data")
 print("=" * 60)
 
 TARGET_ROWS = 100_000
-chunks = []
-rows_collected = 0
+SAMPLE_RATE = 0.10   # read ~10% of each chunk — enough to cover full date range
 
+chunks = []
 for chunk in pd.read_csv(DATA_PATH, chunksize=50_000, low_memory=False):
     chunk = chunk[chunk['loan_status'].isin(['Fully Paid', 'Charged Off'])]
-    if rows_collected < TARGET_ROWS:
-        take = min(len(chunk), TARGET_ROWS - rows_collected)
-        chunks.append(chunk.iloc[:take])
-        rows_collected += take
-    else:
-        break
+    chunks.append(chunk.sample(frac=SAMPLE_RATE, random_state=42))
 
 df = pd.concat(chunks, ignore_index=True)
+if len(df) > TARGET_ROWS:
+    df = df.sample(n=TARGET_ROWS, random_state=42).reset_index(drop=True)
 print(f"Sample size: {len(df):,}")
 print(f"Default rate (Charged Off): {(df['loan_status'] == 'Charged Off').mean():.4f}")
 print(f"Date range of issue_d field: {df['issue_d'].min()} – {df['issue_d'].max()}")
@@ -159,17 +156,28 @@ for col in LOG_COLS:
 # ─── 8. One-Hot Encoding ─────────────────────────────────────────────────────
 df_model = pd.get_dummies(df_model, columns=CATEGORICAL_FEATS, drop_first=True)
 
-# ─── 9. Train/Test Split ─────────────────────────────────────────────────────
+# ─── 9. Out-of-Time (OOT) Train/Test Split ──────────────────────────────────
+# Carry temporal index into df_model for OOT split, then drop before training
+df_model['issue_d_parsed'] = df['issue_d_parsed']
+
 y = df_model['target']
 X = df_model.drop(columns=['target'])
-feature_names = X.columns.tolist()
+feature_names = [c for c in X.columns if c != 'issue_d_parsed']
 
-X_train, X_test, y_train, y_test = train_test_split(
-    X, y, test_size=0.20, random_state=42, stratify=y
-)
-print(f"\nTrain: {X_train.shape}, Test: {X_test.shape}")
-print(f"Train default rate: {y_train.mean():.4f}")
-print(f"Test default rate:  {y_test.mean():.4f}")
+# Temporal masks on the model index
+_dev_mask = X['issue_d_parsed'] <= pd.Timestamp(TEMPORAL_CUTOFF)
+_oot_mask = X['issue_d_parsed'] >  pd.Timestamp(TEMPORAL_CUTOFF)
+
+X_train = X[_dev_mask].drop(columns=['issue_d_parsed'])
+X_test  = X[_oot_mask].drop(columns=['issue_d_parsed'])
+y_train = y[_dev_mask]
+y_test  = y[_oot_mask]
+
+print(f"\nOOT Split (temporal cutoff: {TEMPORAL_CUTOFF})")
+print(f"  Train (dev)  : {X_train.shape}  — loans issued <= {TEMPORAL_CUTOFF}")
+print(f"  Test  (OOT)  : {X_test.shape}  — loans issued >  {TEMPORAL_CUTOFF}")
+print(f"  Train default rate: {y_train.mean():.4f}")
+print(f"  OOT   default rate: {y_test.mean():.4f}")
 
 # ─── 10. Standard Scaling ────────────────────────────────────────────────────
 scaler = StandardScaler()
@@ -266,8 +274,8 @@ print("\nSTEP 3b: PSI — Development vs. Monitoring period")
 # Align temporal masks to the feature matrix X by index
 dev_mask_X = df.loc[X.index, 'issue_d_parsed'] <= cutoff
 mon_mask_X = df.loc[X.index, 'issue_d_parsed'] >  cutoff
-X_dev_psi  = X[dev_mask_X]
-X_mon_psi  = X[mon_mask_X]
+X_dev_psi  = X[dev_mask_X].drop(columns=["issue_d_parsed"], errors="ignore")
+X_mon_psi  = X[mon_mask_X].drop(columns=["issue_d_parsed"], errors="ignore")
 print(f"  Dev period  : {dev_mask_X.sum():,} loans")
 print(f"  Mon period  : {mon_mask_X.sum():,} loans")
 
