@@ -6,6 +6,8 @@ SR 11-7 Model Validation Project
 
 import os
 import json
+import sqlite3
+from datetime import datetime
 import warnings
 import numpy as np
 import pandas as pd
@@ -30,6 +32,9 @@ DATA_PATH = "/root/.openclaw/workspace/data/accepted_2007_to_2018Q4.csv"
 OUT_DIR   = "/root/.openclaw/workspace/projects/lending-club-real-validation"
 os.makedirs(OUT_DIR, exist_ok=True)
 
+TEMPORAL_CUTOFF = "2015-12-31"   # dev: <= cutoff  |  monitoring: > cutoff
+DB_PATH         = os.path.join(OUT_DIR, "mv_assistant.db")
+
 # ─── 1. Data Sampling ─────────────────────────────────────────────────────────
 print("=" * 60)
 print("STEP 1: Loading 100k stratified sample from real Lending Club data")
@@ -52,6 +57,20 @@ df = pd.concat(chunks, ignore_index=True)
 print(f"Sample size: {len(df):,}")
 print(f"Default rate (Charged Off): {(df['loan_status'] == 'Charged Off').mean():.4f}")
 print(f"Date range of issue_d field: {df['issue_d'].min()} – {df['issue_d'].max()}")
+
+# ─── 1b. Temporal split for PSI ────────────────────────────────────────────
+print("\nSTEP 1b: Temporal split for PSI")
+df['issue_d_parsed'] = pd.to_datetime(df['issue_d'], format='%b-%Y', errors='coerce')
+cutoff = pd.Timestamp(TEMPORAL_CUTOFF)
+_dev = df['issue_d_parsed'] <= cutoff
+_mon = df['issue_d_parsed'] >  cutoff
+print(f"  Temporal cutoff : {TEMPORAL_CUTOFF}")
+print(f"  Dev period      : {_dev.sum():,} loans  "
+      f"({df.loc[_dev, 'issue_d_parsed'].dt.to_period('M').min()} – "
+      f"{df.loc[_dev, 'issue_d_parsed'].dt.to_period('M').max()})")
+print(f"  Monitoring      : {_mon.sum():,} loans  "
+      f"({df.loc[_mon, 'issue_d_parsed'].dt.to_period('M').min()} – "
+      f"{df.loc[_mon, 'issue_d_parsed'].dt.to_period('M').max()})")
 
 # ─── 2. Feature Selection & Target ───────────────────────────────────────────
 print("\nSTEP 2: Feature engineering and preprocessing")
@@ -184,6 +203,23 @@ def ks_stat(y_true, y_prob):
 def gini(auc):
     return 2 * auc - 1
 
+def compute_psi(expected, actual, n_bins=10):
+    """Population Stability Index.
+    PSI < 0.10 STABLE | 0.10-0.25 INVESTIGATE | >= 0.25 ACTION_REQUIRED
+    """
+    breakpoints = np.percentile(expected, np.linspace(0, 100, n_bins + 1))
+    breakpoints[0], breakpoints[-1] = -np.inf, np.inf
+    exp_counts = np.histogram(expected, bins=breakpoints)[0]
+    act_counts = np.histogram(actual,   bins=breakpoints)[0]
+    exp_pct = np.where(exp_counts == 0, 1e-4, exp_counts / len(expected))
+    act_pct = np.where(act_counts == 0, 1e-4, act_counts / len(actual))
+    return float(np.sum((act_pct - exp_pct) * np.log(act_pct / exp_pct)))
+
+def psi_flag(psi):
+    if psi < 0.10: return "STABLE"
+    if psi < 0.25: return "INVESTIGATE"
+    return "ACTION_REQUIRED"
+
 lr_metrics = {
     'accuracy':    accuracy_score(y_test, y_pred_lr),
     'f1':          f1_score(y_test, y_pred_lr),
@@ -224,6 +260,51 @@ xgb_metrics = {
 print(f"XGBoost AUC: {xgb_metrics['auc_roc']:.4f}")
 print(f"XGBoost KS:  {xgb_metrics['ks']:.4f}")
 print(f"XGBoost Gini:{xgb_metrics['gini']:.4f}")
+
+# ─── 13b. PSI — Development vs. Monitoring period ───────────────────────────
+print("\nSTEP 3b: PSI — Development vs. Monitoring period")
+# Align temporal masks to the feature matrix X by index
+dev_mask_X = df.loc[X.index, 'issue_d_parsed'] <= cutoff
+mon_mask_X = df.loc[X.index, 'issue_d_parsed'] >  cutoff
+X_dev_psi  = X[dev_mask_X]
+X_mon_psi  = X[mon_mask_X]
+print(f"  Dev period  : {dev_mask_X.sum():,} loans")
+print(f"  Mon period  : {mon_mask_X.sum():,} loans")
+
+y_prob_dev_psi = xgb_model.predict_proba(X_dev_psi)[:, 1]
+y_prob_mon_psi = xgb_model.predict_proba(X_mon_psi)[:, 1]
+
+psi_value  = compute_psi(y_prob_dev_psi, y_prob_mon_psi)
+psi_status = psi_flag(psi_value)
+print(f"  PSI         : {psi_value:.4f}  →  {psi_status}")
+print(f"  Thresholds  : < 0.10 STABLE | 0.10–0.25 INVESTIGATE | ≥ 0.25 ACTION_REQUIRED")
+
+# Per-period AUC for drift signal
+def _safe_auc(y_true, y_prob):
+    try:
+        return float(roc_auc_score(y_true, y_prob)) if y_true.nunique() > 1 else None
+    except Exception:
+        return None
+
+auc_dev = _safe_auc(y.loc[X_dev_psi.index], y_prob_dev_psi)
+auc_mon = _safe_auc(y.loc[X_mon_psi.index], y_prob_mon_psi)
+if auc_dev and auc_mon:
+    print(f"  AUC dev={auc_dev:.4f}  AUC mon={auc_mon:.4f}  (drift: {abs(auc_mon - auc_dev):.4f})")
+
+# PSI score-distribution overlay plot
+fig, ax = plt.subplots(figsize=(9, 5))
+ax.hist(y_prob_dev_psi, bins=40, alpha=0.6, density=True,
+        label=f"Dev (≤ {TEMPORAL_CUTOFF})", color="steelblue")
+ax.hist(y_prob_mon_psi, bins=40, alpha=0.6, density=True,
+        label=f"Monitoring (> {TEMPORAL_CUTOFF})", color="darkorange")
+ax.set_xlabel("Predicted Probability of Default")
+ax.set_ylabel("Density")
+ax.set_title(f"PSI Score Distribution: Dev vs. Monitoring  (PSI={psi_value:.4f} — {psi_status})")
+ax.legend(); ax.grid(alpha=0.3)
+fig.tight_layout()
+fig.savefig(os.path.join(OUT_DIR, "psi_distribution.png"), dpi=150)
+plt.close(fig)
+print("  psi_distribution.png saved")
 
 # ─── 14. Plots ───────────────────────────────────────────────────────────────
 print("\nSTEP 4: Generating plots")
@@ -392,6 +473,17 @@ results = {
     "validation_decision": "CONDITIONALLY APPROVED" if xgb_metrics['auc_roc'] >= 0.65 else "REQUIRES REMEDIATION",
 }
 
+# ─── PSI fields added to results before serialisation ───────────────────────
+results['psi'] = {
+    'value':           psi_value,
+    'flag':            psi_status,
+    'temporal_cutoff': TEMPORAL_CUTOFF,
+    'dev_n':           int(dev_mask_X.sum()),
+    'monitoring_n':    int(mon_mask_X.sum()),
+    'auc_dev':         auc_dev,
+    'auc_mon':         auc_mon,
+}
+
 with open(os.path.join(OUT_DIR, 'results.json'), 'w') as f:
     json.dump(results, f, indent=2)
 
@@ -414,3 +506,102 @@ print(f"\nCV AUC: {cv_scores.mean():.4f} ± {cv_scores.std():.4f}")
 print(f"\nValidation Decision: {results['validation_decision']}")
 print(f"{'='*60}")
 print("All outputs saved to:", OUT_DIR)
+
+# ─── 20. Persist validation run to SQLite ─────────────────────────────────
+print(f"\n{'='*60}")
+print("STEP 7: Persisting validation run to SQLite")
+print(f"{'='*60}")
+
+def _init_validation_db(db_path):
+    con = sqlite3.connect(db_path)
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS validation_runs (
+            id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_timestamp           TEXT    NOT NULL,
+            model_name              TEXT    NOT NULL,
+            auc_roc                 REAL,
+            ks_stat                 REAL,
+            gini                    REAL,
+            brier_score             REAL,
+            f1_score                REAL,
+            accuracy                REAL,
+            psi                     REAL,
+            psi_flag                TEXT,
+            temporal_cutoff         TEXT,
+            dev_n                   INTEGER,
+            monitoring_n            INTEGER,
+            dev_period_start        TEXT,
+            dev_period_end          TEXT,
+            monitoring_period_start TEXT,
+            monitoring_period_end   TEXT,
+            sample_size             INTEGER,
+            default_rate            REAL,
+            cv_mean_auc             REAL,
+            cv_std_auc              REAL,
+            validation_decision     TEXT,
+            metrics_json            TEXT
+        )
+    """)
+    con.commit()
+    return con
+
+_dev_dates = df.loc[X_dev_psi.index, 'issue_d_parsed'].dropna()
+_mon_dates = df.loc[X_mon_psi.index, 'issue_d_parsed'].dropna()
+
+_run_record = {
+    "run_timestamp":           datetime.utcnow().isoformat(),
+    "model_name":              "XGBoost",
+    "auc_roc":                 xgb_metrics['auc_roc'],
+    "ks_stat":                 xgb_metrics['ks'],
+    "gini":                    xgb_metrics['gini'],
+    "brier_score":             xgb_metrics['brier_score'],
+    "f1_score":                xgb_metrics['f1'],
+    "accuracy":                xgb_metrics['accuracy'],
+    "psi":                     psi_value,
+    "psi_flag":                psi_status,
+    "temporal_cutoff":         TEMPORAL_CUTOFF,
+    "dev_n":                   int(dev_mask_X.sum()),
+    "monitoring_n":            int(mon_mask_X.sum()),
+    "dev_period_start":        str(_dev_dates.min().date()) if len(_dev_dates) else None,
+    "dev_period_end":          str(_dev_dates.max().date()) if len(_dev_dates) else None,
+    "monitoring_period_start": str(_mon_dates.min().date()) if len(_mon_dates) else None,
+    "monitoring_period_end":   str(_mon_dates.max().date()) if len(_mon_dates) else None,
+    "sample_size":             int(len(df)),
+    "default_rate":            float(results['data']['default_rate_overall']),
+    "cv_mean_auc":             float(cv_scores.mean()),
+    "cv_std_auc":              float(cv_scores.std()),
+    "validation_decision":     results['validation_decision'],
+    "metrics_json":            json.dumps(results),
+}
+
+_con = _init_validation_db(DB_PATH)
+_con.execute("""
+    INSERT INTO validation_runs (
+        run_timestamp, model_name, auc_roc, ks_stat, gini, brier_score,
+        f1_score, accuracy, psi, psi_flag, temporal_cutoff,
+        dev_n, monitoring_n, dev_period_start, dev_period_end,
+        monitoring_period_start, monitoring_period_end,
+        sample_size, default_rate, cv_mean_auc, cv_std_auc,
+        validation_decision, metrics_json
+    ) VALUES (
+        :run_timestamp, :model_name, :auc_roc, :ks_stat, :gini, :brier_score,
+        :f1_score, :accuracy, :psi, :psi_flag, :temporal_cutoff,
+        :dev_n, :monitoring_n, :dev_period_start, :dev_period_end,
+        :monitoring_period_start, :monitoring_period_end,
+        :sample_size, :default_rate, :cv_mean_auc, :cv_std_auc,
+        :validation_decision, :metrics_json
+    )
+""", _run_record)
+_con.commit()
+
+_all_runs = _con.execute(
+    "SELECT id, run_timestamp, auc_roc, psi, psi_flag, validation_decision "
+    "FROM validation_runs ORDER BY id"
+).fetchall()
+_con.close()
+
+print(f"  Saved as run #{_all_runs[-1][0]} — {DB_PATH}")
+print(f"\n  {'ID':<4} {'Timestamp':<26} {'AUC':>6} {'PSI':>7} {'PSI Flag':<16} Decision")
+print(f"  {'-'*4} {'-'*26} {'-'*6} {'-'*7} {'-'*16} {'-'*25}")
+for _r in _all_runs:
+    print(f"  {_r[0]:<4} {_r[1]:<26} {_r[2]:>6.4f} {_r[3]:>7.4f} {_r[4]:<16} {_r[5]}")

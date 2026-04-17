@@ -1,0 +1,23 @@
+# Data — too large for git
+data/
+*.csv
+
+# Runtime outputs (regenerated each run)
+*.png
+results.json
+mv_assistant.db
+*.db
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+*.egg-info/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# OS
+.DS_Store
